@@ -1,13 +1,19 @@
-use core::{iter::FusedIterator, ops::Range, slice::Iter};
-use std::sync::Arc;
+use core::{iter::FusedIterator, num::NonZeroUsize, ops::Range, slice::Iter};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use duplicate::duplicate;
 use enum_map::EnumMap;
+use lru::LruCache;
+use nonzero_ext::nonzero;
 use once_cell::sync::OnceCell;
 
 use crate::{
-    altair::primitives::NonZeroGwei, nonstandard::RelativeEpoch, phase0::primitives::ValidatorIndex,
+    altair::primitives::NonZeroGwei,
+    nonstandard::RelativeEpoch,
+    phase0::primitives::{Epoch, H256, ValidatorIndex},
 };
+
+const SHUFFLING_CACHE_SIZE: NonZeroUsize = nonzero!(8_usize);
 
 // Possible optimization: cache all proposer indices in an epoch.
 // If possible, compute proposer indices in one go along with
@@ -27,6 +33,7 @@ pub struct Cache {
     pub proposer_index: OnceCell<ValidatorIndex>,
     pub shufflings: EnumMap<RelativeEpoch, OnceCell<Arc<Shuffling>>>,
     pub total_active_balance: EnumMap<RelativeEpoch, OnceCell<NonZeroGwei>>,
+    pub shuffling_cache: Option<Arc<ShufflingCache>>,
 }
 
 impl Cache {
@@ -51,6 +58,27 @@ impl Cache {
 pub struct Shuffling {
     pub ordered: OnceCell<PackedIndices>,
     pub shuffled: OnceCell<PackedIndices>,
+}
+
+#[derive(Debug)]
+pub struct ShufflingCache {
+    entries: Mutex<LruCache<(Epoch, H256), Arc<Shuffling>>>,
+}
+
+impl Default for ShufflingCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(LruCache::new(SHUFFLING_CACHE_SIZE)),
+        }
+    }
+}
+
+impl ShufflingCache {
+    pub fn get_or_insert(&self, epoch: Epoch, dependent_root: H256) -> Arc<Shuffling> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+
+        Arc::clone(entries.get_or_insert((epoch, dependent_root), Arc::default))
+    }
 }
 
 // Possible optimization: store the discriminant in alignment bits.

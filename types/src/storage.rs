@@ -812,7 +812,12 @@ impl<P: Preset> Patch<Arc<BeaconState<P>>> for BeaconStatePatchV1<P> {
 fn reset_cache<P: Preset, S: BeaconStateTrait<P>>(state: &mut Hc<S>) -> &mut S {
     let state = state.as_mut();
 
-    *state.cache_mut() = Cache::default();
+    let shuffling_cache = state.cache_mut().shuffling_cache.take();
+
+    *state.cache_mut() = Cache {
+        shuffling_cache,
+        ..Cache::default()
+    };
 
     state
 }

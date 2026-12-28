@@ -9791,6 +9791,7 @@ dependencies = [
  "hex-literal",
  "im",
  "itertools 0.14.0",
+ "lru",
  "nonzero_ext",
  "once_cell",
  "primitive-types",

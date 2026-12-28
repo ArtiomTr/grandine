@@ -18,6 +18,7 @@ use types::{
     nonstandard::StorageMode,
     phase0::primitives::Slot,
     preset::Preset,
+    traits::BeaconState as _,
 };
 
 use crate::{
@@ -104,7 +105,7 @@ where
         pubkey_cache: Arc<PubkeyCache>,
         store_config: StoreConfig,
         anchor_block: Arc<SignedBeaconBlock<P>>,
-        anchor_state: Arc<BeaconState<P>>,
+        mut anchor_state: Arc<BeaconState<P>>,
         tick: Tick,
         database: Database,
         execution_engine: E,
@@ -128,6 +129,9 @@ where
             )
             .expect("the default state cache sizes are valid"),
         );
+
+        anchor_state.make_mut().cache_mut().shuffling_cache =
+            Some(storage.shuffling_cache.clone_arc());
 
         Self::new(
             chain_config,

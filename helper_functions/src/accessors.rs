@@ -259,7 +259,7 @@ pub fn get_or_init_active_validator_indices_ordered<P: Preset>(
     relative_epoch: RelativeEpoch,
     report_cache_miss: bool,
 ) -> Result<&PackedIndices> {
-    let shuffling = state.cache().shufflings[relative_epoch].get_or_init(Arc::default);
+    let shuffling = get_or_init_shuffling(state, relative_epoch)?;
 
     shuffling.ordered.get_or_try_init(|| {
         if report_cache_miss {
@@ -332,7 +332,7 @@ pub fn get_or_init_active_validator_indices_shuffled<P: Preset>(
 where
     P::ValidatorRegistryLimit: FitsInU64,
 {
-    let shuffling = state.cache().shufflings[relative_epoch].get_or_init(Arc::default);
+    let shuffling = get_or_init_shuffling(state, relative_epoch)?;
 
     shuffling.shuffled.get_or_try_init(|| {
         if report_cache_miss {
@@ -349,6 +349,28 @@ where
 
         Ok(shuffle_indices::<P>(ordered, seed))
     })
+}
+
+fn get_or_init_shuffling<P: Preset>(
+    state: &impl BeaconState<P>,
+    relative_epoch: RelativeEpoch,
+) -> Result<&Shuffling> {
+    state.cache().shufflings[relative_epoch]
+        .get_or_try_init(|| {
+            let epoch = absolute_epoch(state, relative_epoch)?;
+            Ok(shared_shuffling(state, epoch))
+        })
+        .map(Arc::as_ref)
+}
+
+fn shared_shuffling<P: Preset>(state: &impl BeaconState<P>, epoch: Epoch) -> Arc<Shuffling> {
+    let Some(shuffling_cache) = state.cache().shuffling_cache.as_deref() else {
+        return Arc::default();
+    };
+
+    let slot = misc::compute_shuffling_dependent_slot::<P>(epoch);
+
+    shuffling_cache.get_or_insert(epoch, state.block_roots().mod_index(slot).copy())
 }
 
 #[must_use]
@@ -1070,16 +1092,12 @@ pub fn initialize_shuffled_indices<'attestations, P: Preset>(
     state: &impl BeaconState<P>,
     attestations: impl IntoIterator<Item = &'attestations (impl Attestation<P> + 'attestations)>,
 ) -> Result<()> {
-    let shufflings = &state.cache().shufflings;
-
-    let have_previous = shufflings[RelativeEpoch::Previous]
-        .get_or_init(Arc::default)
+    let have_previous = get_or_init_shuffling(state, RelativeEpoch::Previous)?
         .shuffled
         .get()
         .is_some();
 
-    let have_current = shufflings[RelativeEpoch::Current]
-        .get_or_init(Arc::default)
+    let have_current = get_or_init_shuffling(state, RelativeEpoch::Current)?
         .shuffled
         .get()
         .is_some();
@@ -1266,7 +1284,7 @@ pub fn ptc_for_epoch_processing<P: Preset>(
     state: &impl BeaconState<P>,
     epoch: Epoch,
 ) -> Result<(Vec<Ptc<P>>, Arc<Shuffling>)> {
-    let shuffling = Arc::<Shuffling>::default();
+    let shuffling = shared_shuffling(state, epoch);
 
     let ordered = shuffling.ordered.get_or_init(|| {
         pack_indices(

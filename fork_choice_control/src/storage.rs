@@ -28,6 +28,7 @@ use tracing::info;
 use transition_functions::combined;
 use typenum::Unsigned as _;
 use types::{
+    cache::ShufflingCache,
     combined::{BeaconState, DataColumnSidecar, SignedBeaconBlock, SignedBlindedBeaconBlock},
     config::Config,
     deneb::{
@@ -95,6 +96,7 @@ pub struct Storage<P: Preset> {
     store_execution_payloads: bool,
     zstd_compression_level: i32,
     pub(crate) pubkey_cache: Arc<PubkeyCache>,
+    pub(crate) shuffling_cache: Arc<ShufflingCache>,
     pub(crate) hierarchy: Hierarchy,
     pub(crate) anchor_slot: Arc<AtomicU64>,
     era_synced_up_to: Arc<AtomicU64>,
@@ -172,6 +174,7 @@ impl<P: Preset> Storage<P> {
         Ok(Self {
             config,
             pubkey_cache,
+            shuffling_cache: Arc::default(),
             database: Arc::new(database),
             storage_mode,
             store_execution_payloads,
@@ -257,7 +260,7 @@ impl<P: Preset> Storage<P> {
         }
 
         let anchor_block;
-        let anchor_state;
+        let mut anchor_state;
         let unfinalized_blocks: UnfinalizedBlocks<P>;
         let loaded_from_remote;
         let mut anchored_by_era = false;
@@ -369,6 +372,9 @@ impl<P: Preset> Storage<P> {
                 loaded_from_remote = false;
             }
         }
+
+        anchor_state.make_mut().cache_mut().shuffling_cache =
+            Some(self.shuffling_cache.clone_arc());
 
         // decompress and load all missing anchor state pubkeys into cache
         if let Err(error) = self.pubkey_cache.load_and_persist_state_keys(&anchor_state) {
@@ -1825,7 +1831,7 @@ impl<P: Preset> Storage<P> {
                 unreachable!("items cannot be empty");
             };
 
-            let frame = match encoding {
+            let mut frame = match encoding {
                 StateEncoding::Frame => Arc::new(
                     BeaconStateFrame::<P>::from_ssz(&self.config, frame_bytes)?
                         .into_state(pubkeys)?,
@@ -1840,6 +1846,8 @@ impl<P: Preset> Storage<P> {
                     unreachable!("the chain is rooted at a row with no parents")
                 }
             };
+
+            frame.make_mut().cache_mut().shuffling_cache = Some(self.shuffling_cache.clone_arc());
 
             if *layer < self.hierarchy.depth() {
                 self.frame_cache
@@ -5895,6 +5903,49 @@ mod tests {
                     "a validator appended by a delta must have its pubkey restored too",
                 );
             }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn states_kept_in_and_read_from_storage_carry_the_shuffling_cache() -> Result<()> {
+        let storage = storage_for_chain_reads();
+        let anchor_state = state_with_validators(0, 6, 0);
+        let finalized_validators = anchor_state.validators();
+        let parent_root = H256::repeat_byte(2);
+        let child_root = H256::repeat_byte(3);
+
+        load_anchor(&storage, anchor_state.clone_arc())?;
+
+        let (_, loaded_state) = storage
+            .forward_spine()
+            .get(0)
+            .expect("the anchor state must be kept in the forward spine");
+
+        storage.append_finalized_states(
+            [
+                (512, Some(parent_root), state_with_validators(512, 6, 1_000)),
+                (544, Some(child_root), state_with_validators(544, 6, 2_000)),
+            ],
+            0,
+            finalized_validators,
+        )?;
+
+        storage.clear_caches();
+
+        let (_, child_state) = storage
+            .state_with_key_by_block_root(child_root, Some(finalized_validators))?
+            .expect("the child state must be readable");
+
+        for state in [loaded_state, child_state] {
+            let shuffling_cache = state
+                .cache()
+                .shuffling_cache
+                .as_ref()
+                .expect("the state must carry the shuffling cache");
+
+            assert!(Arc::ptr_eq(shuffling_cache, &storage.shuffling_cache));
         }
 
         Ok(())

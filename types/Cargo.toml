@@ -22,6 +22,7 @@ generic-array = { workspace = true }
 hex = { workspace = true }
 hex-literal = { workspace = true }
 itertools = { workspace = true }
+lru = { workspace = true }
 nonzero_ext = { workspace = true }
 once_cell = { workspace = true }
 primitive-types = { workspace = true }

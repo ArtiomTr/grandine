@@ -809,6 +809,8 @@ pub fn epoch_report(
 ) -> Result<EpochReport> {
     process_slots_for_epoch_report(config, pubkey_cache, state)?;
 
+    state.cache_mut().shuffling_cache = None;
+
     let report = match state {
         BeaconState::Phase0(state) => phase0::epoch_report(config, state)?.into(),
         BeaconState::Altair(state) => altair::epoch_report(config, pubkey_cache, state)?.into(),
@@ -1260,6 +1262,82 @@ pub struct PayloadEnvelopePhaseError {
     envelope_slot: Slot,
     state_phase: Phase,
     state_slot: Slot,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bls::PublicKeyBytes;
+    use types::{
+        electra::{beacon_state::BeaconState as ElectraBeaconState, containers::PendingDeposit},
+        nonstandard::RelativeEpoch,
+        phase0::{consts::FAR_FUTURE_EPOCH, containers::Validator},
+        preset::Minimal,
+    };
+
+    use super::*;
+
+    #[test]
+    fn epoch_reports_do_not_change_shufflings_of_the_canonical_chain() -> Result<()> {
+        let config = Config::minimal().start_and_stay_in(Phase::Electra);
+        let pubkey_cache = PubkeyCache::default();
+        let pubkey = PublicKeyBytes::repeat_byte(1);
+
+        let validator = Validator {
+            effective_balance: 32_000_000_000,
+            exit_epoch: FAR_FUTURE_EPOCH,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+            ..Validator::default()
+        };
+
+        let mut canonical_state = BeaconState::from(ElectraBeaconState::<Minimal> {
+            slot: misc::compute_start_slot_at_epoch::<Minimal>(8),
+            validators: [
+                validator.clone(),
+                Validator {
+                    pubkey,
+                    effective_balance: 17_000_000_000,
+                    ..validator
+                },
+            ]
+            .try_into()?,
+            balances: [32_000_000_000, 15_000_000_000].try_into()?,
+            previous_epoch_participation: [0, 0].try_into()?,
+            current_epoch_participation: [0, 0].try_into()?,
+            inactivity_scores: [0, 0].try_into()?,
+            pending_deposits: [PendingDeposit {
+                pubkey,
+                amount: 17_000_000_000,
+                ..PendingDeposit::default()
+            }]
+            .try_into()?,
+            ..ElectraBeaconState::default()
+        });
+
+        canonical_state.cache_mut().shuffling_cache = Some(Arc::default());
+
+        let mut replayed_state = canonical_state.clone();
+
+        for _ in 8..14 {
+            epoch_report(&config, &pubkey_cache, &mut replayed_state)?;
+        }
+
+        let slot = replayed_state.slot();
+
+        process_slots(&config, &pubkey_cache, &mut canonical_state, slot)?;
+
+        let replayed =
+            accessors::active_validator_indices_ordered(&replayed_state, RelativeEpoch::Current)?;
+
+        let canonical =
+            accessors::active_validator_indices_ordered(&canonical_state, RelativeEpoch::Current)?;
+
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(canonical.len(), 2);
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
