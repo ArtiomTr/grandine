@@ -35,6 +35,7 @@ use types::{
     BuilderPendingPayments, BuilderPendingWithdrawals, Builders, ProposerLookahead, Ptc,
     RandaoMixes,
     altair::containers::SyncCommittee,
+    cache::PackedIndices,
     combined::{
         BeaconState, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, UnblindError,
     },
@@ -1338,6 +1339,55 @@ where
         Ok(self
             .state_at_slot_blocking(slot)?
             .map(|state| state.map(|state| accessors::total_active_balance(&*state))))
+    }
+
+    pub fn shuffling_at_slot(&self, slot: Slot, epoch: Epoch) -> Result<Option<PackedIndices>> {
+        let shuffling_cache = &self.storage().shuffling_cache;
+        let dependent_slot = misc::compute_shuffling_dependent_slot::<P>(epoch);
+        let dependent_root = self.block_root_before_or_at_slot(dependent_slot)?;
+
+        if let Some(dependent_root) = dependent_root
+            && let Some(shuffling) = shuffling_cache.get(epoch, dependent_root)
+            && let Some(shuffled) = shuffling.shuffled.get()
+        {
+            return Ok(Some(shuffled.clone()));
+        }
+
+        if let Some((active, seed_mix)) = self.active_validators_and_seed_mix_at_epoch(epoch)? {
+            let shuffling = dependent_root
+                .map(|dependent_root| shuffling_cache.get_or_insert(epoch, dependent_root))
+                .unwrap_or_default();
+
+            let shuffled = accessors::get_or_init_shuffled_from_active_validators::<P>(
+                &shuffling, &active, seed_mix, epoch,
+            );
+
+            return Ok(Some(shuffled.clone()));
+        }
+
+        self.ensure_slot_reachable(slot)?;
+
+        if let Some(WithStatus { value: state, .. }) = self.state_in_memory(slot)? {
+            let relative_epoch = accessors::relative_epoch(&state, epoch)?;
+            let shuffled = accessors::active_validator_indices_shuffled(&state, relative_epoch)?;
+
+            return Ok(Some(shuffled.clone()));
+        }
+
+        let Some(WithStatus { value: fields, .. }) =
+            self.validators_and_randao_mixes_at_slot(slot)?
+        else {
+            return Ok(None);
+        };
+
+        let ((partial_validators, _), randao_mixes) = fields;
+
+        accessors::compute_shuffled_active_validator_indices::<P>(
+            &partial_validators,
+            &randao_mixes,
+            epoch,
+        )
+        .map(Some)
     }
 
     pub fn active_validators_and_seed_mix_at_epoch(

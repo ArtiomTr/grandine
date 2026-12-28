@@ -74,6 +74,14 @@ impl Default for ShufflingCache {
 }
 
 impl ShufflingCache {
+    pub fn get(&self, epoch: Epoch, dependent_root: H256) -> Option<Arc<Shuffling>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(epoch, dependent_root))
+            .map(Arc::clone)
+    }
+
     pub fn get_or_insert(&self, epoch: Epoch, dependent_root: H256) -> Arc<Shuffling> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
 

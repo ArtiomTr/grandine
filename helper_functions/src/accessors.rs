@@ -4,6 +4,7 @@ use std::{collections::HashSet, sync::Arc};
 use anyhow::{Result, anyhow, bail, ensure};
 use arithmetic::{NonZeroExt as _, U64Ext as _, UsizeExt as _};
 use bit_field::BitField as _;
+use bitvec::slice::BitSlice;
 use bls::{AggregatePublicKey, PublicKeyBytes, traits::AggregatePublicKey as _};
 use itertools::{EitherOrBoth, Itertools as _};
 use nonzero_ext::nonzero;
@@ -371,6 +372,31 @@ fn shared_shuffling<P: Preset>(state: &impl BeaconState<P>, epoch: Epoch) -> Arc
     let slot = misc::compute_shuffling_dependent_slot::<P>(epoch);
 
     shuffling_cache.get_or_insert(epoch, state.block_roots().mod_index(slot).copy())
+}
+
+pub fn get_or_init_shuffled_from_active_validators<'shuffling, P: Preset>(
+    shuffling: &'shuffling Shuffling,
+    active: &BitSlice<u8>,
+    seed_mix: H256,
+    epoch: Epoch,
+) -> &'shuffling PackedIndices
+where
+    P::ValidatorRegistryLimit: FitsInU64,
+{
+    shuffling.shuffled.get_or_init(|| {
+        let ordered = shuffling.ordered.get_or_init(|| {
+            pack_indices(
+                active.iter_ones().map(|index| {
+                    ValidatorIndex::try_from(index).expect("validator indices fit in u64")
+                }),
+                active.len(),
+            )
+        });
+
+        let seed = compute_seed_from_mix(seed_mix, epoch, DOMAIN_BEACON_ATTESTER);
+
+        shuffle_indices::<P>(ordered, seed)
+    })
 }
 
 #[must_use]

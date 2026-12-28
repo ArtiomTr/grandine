@@ -28,6 +28,7 @@ use std_ext::ArcExt as _;
 use tokio::sync::broadcast::Receiver;
 use typenum::Unsigned as _;
 use types::{
+    cache::PackedIndices,
     combined::{
         Attestation, AttesterSlashing, BeaconState, DataColumnSidecar, SignedAggregateAndProof,
         SignedBeaconBlock,
@@ -1491,6 +1492,41 @@ impl<P: Preset> Context<P> {
         range: Range<Slot>,
     ) -> Result<Vec<BlockWithRoot<StoredBlock<P>>>> {
         self.controller().stored_blocks_by_range(range)
+    }
+
+    pub fn assert_shuffling_reused_after_eviction(&self, slot: Slot) {
+        let controller = self.controller();
+        let shuffling_cache = &controller.storage().shuffling_cache;
+        let epoch = epoch_at_slot(slot);
+
+        let dependent_root = controller
+            .block_root_before_or_at_slot(misc::compute_shuffling_dependent_slot::<P>(epoch))
+            .expect("no storage errors should occur")
+            .expect("the dependent block should be found by slot");
+
+        assert!(shuffling_cache.get(epoch, dependent_root).is_some());
+
+        let before = self.shuffling_at_slot(slot);
+
+        for other_epoch in (epoch.saturating_add(1)..).take(100) {
+            shuffling_cache.get_or_insert(other_epoch, H256::default());
+        }
+
+        assert!(shuffling_cache.get(epoch, dependent_root).is_none());
+        assert!(Arc::ptr_eq(&before, &self.shuffling_at_slot(slot)));
+    }
+
+    fn shuffling_at_slot(&self, slot: Slot) -> Arc<[u8]> {
+        let shuffling = self
+            .controller()
+            .shuffling_at_slot(slot, epoch_at_slot(slot))
+            .expect("no storage errors should occur");
+
+        let Some(PackedIndices::U8(indices)) = shuffling else {
+            panic!("the shuffling of fewer than 256 validators should be found and fit in u8");
+        };
+
+        indices
     }
 
     // Checks that the state in `slot` can be found by its state root,

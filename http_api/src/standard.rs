@@ -1037,7 +1037,6 @@ fn state_validator_balances<P: Preset, W: Wait>(
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/committees`
-#[expect(clippy::too_many_lines)]
 #[instrument(skip_all, level = "debug", name = "http_api::state_committees")]
 pub async fn state_committees<P: Preset, W: Wait>(
     State(controller): State<ApiController<P, W>>,
@@ -1055,82 +1054,36 @@ pub async fn state_committees<P: Preset, W: Wait>(
         StateId::Head | StateId::Genesis | StateId::Finalized | StateId::Justified => None,
     };
 
-    if let Some(state_slot) = stored_slot {
-        let state_epoch = misc::compute_epoch_at_slot::<P>(state_slot);
-        let epoch = query.epoch.unwrap_or(state_epoch);
-
-        if accessors::compute_relative_epoch(state_epoch, epoch).is_ok() {
-            let WithStatus {
-                value: (),
-                status,
-                finalized,
-            } = controller
-                .status_at_slot(state_slot)?
+    let (mut state_slot, response) = match stored_slot {
+        Some(slot) => {
+            let status = controller
+                .status_at_slot(slot)?
                 .ok_or(Error::StateNotFound)?;
 
-            if let Some(slot) = query.slot
-                && misc::compute_epoch_at_slot::<P>(slot) != epoch
-            {
-                return Err(Error::SlotNotInEpoch);
-            }
-
-            let registry = tokio::task::block_in_place(|| {
-                controller.active_validators_and_seed_mix_at_epoch(epoch)
-            })?;
-
-            if let Some((active, seed_mix)) = registry {
-                let seed =
-                    accessors::compute_seed_from_mix(seed_mix, epoch, DOMAIN_BEACON_ATTESTER);
-
-                let ordered = accessors::pack_indices(
-                    active.iter_ones().map(|index| {
-                        ValidatorIndex::try_from(index).expect("validator indices fit in u64")
-                    }),
-                    active.len(),
-                );
-
-                let indices = accessors::shuffle_indices::<P>(&ordered, seed);
-
-                return Ok(
-                    EthResponse::json(committees_in_epoch::<P>(&indices, epoch, &query)?)
-                        .execution_optimistic(status.is_optimistic())
-                        .finalized(finalized),
-                );
-            }
+            (slot, status.map(|()| None))
         }
-    }
-
-    let (state_slot, response) = match stored_slot {
-        Some(slot) => (
-            slot,
-            tokio::task::block_in_place(|| controller.validators_and_randao_mixes_at_slot(slot))?,
-        ),
         None => {
             let state = state_id::state(&state_id, &controller, &anchor_checkpoint_provider)?;
-            let slot = state.value.slot();
 
-            let response = state.map(|state| {
-                let (_, effective_balances, partial_validators) = state.validators().columns();
-
-                (
-                    (partial_validators.clone(), effective_balances.clone()),
-                    state.randao_mixes().clone(),
-                )
-            });
-
-            (slot, Some(response))
+            (state.value.slot(), state.map(Some))
         }
     };
 
     let WithStatus {
-        value: mut fields,
+        value: mut state,
         status,
         finalized,
-    } = response.ok_or(Error::StateNotFound)?;
+    } = response;
 
-    let mut state_epoch = misc::compute_epoch_at_slot::<P>(state_slot);
+    let state_epoch = misc::compute_epoch_at_slot::<P>(state_slot);
     let epoch = query.epoch.unwrap_or(state_epoch);
     let current_epoch = misc::compute_epoch_at_slot::<P>(controller.slot());
+
+    if let Some(slot) = query.slot
+        && misc::compute_epoch_at_slot::<P>(slot) != epoch
+    {
+        return Err(Error::SlotNotInEpoch);
+    }
 
     // The head state is not advanced to the current slot, so until the first
     // block of an epoch is imported it is an epoch behind and cannot compute
@@ -1139,33 +1092,22 @@ pub async fn state_committees<P: Preset, W: Wait>(
         && state_epoch < current_epoch
         && epoch == current_epoch.saturating_add(1)
     {
-        let start_slot = misc::compute_start_slot_at_epoch::<P>(current_epoch);
-
-        fields = tokio::task::block_in_place(|| {
-            controller.validators_and_randao_mixes_at_slot(start_slot)
-        })?
-        .ok_or(Error::StateNotFound)?
-        .value;
-
-        state_epoch = current_epoch;
-    }
-
-    if let Some(slot) = query.slot
-        && misc::compute_epoch_at_slot::<P>(slot) != epoch
-    {
-        return Err(Error::SlotNotInEpoch);
+        state = None;
+        state_slot = misc::compute_start_slot_at_epoch::<P>(current_epoch);
     }
 
     // Committees are only available for the previous, current and next epoch of the state.
-    accessors::compute_relative_epoch(state_epoch, epoch).map_err(Error::InvalidEpoch)?;
+    let relative_epoch =
+        accessors::compute_relative_epoch(misc::compute_epoch_at_slot::<P>(state_slot), epoch)
+            .map_err(Error::InvalidEpoch)?;
 
-    let ((partial_validators, _), randao_mixes) = fields;
-
-    let indices = accessors::compute_shuffled_active_validator_indices::<P>(
-        &partial_validators,
-        &randao_mixes,
-        epoch,
-    )?;
+    let indices = match state {
+        Some(state) => {
+            accessors::active_validator_indices_shuffled(&state, relative_epoch)?.clone()
+        }
+        None => tokio::task::block_in_place(|| controller.shuffling_at_slot(state_slot, epoch))?
+            .ok_or(Error::StateNotFound)?,
+    };
 
     Ok(
         EthResponse::json(committees_in_epoch::<P>(&indices, epoch, &query)?)

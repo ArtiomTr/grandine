@@ -5952,6 +5952,21 @@ fn proposal_reorg_is_not_predicted_for_first_slot_of_epoch_on_non_finalizing_cha
 }
 
 #[test]
+fn shuffling_evicted_from_the_cache_is_reused_from_the_state_in_memory() {
+    let mut context = Context::minimal();
+
+    let (_, genesis_state) = context.genesis();
+    let blocks = context.full_blocks_up_to_epoch(&genesis_state, 3);
+
+    for block in &blocks {
+        context.on_slot(block.message().slot());
+        context.on_acceptable_block(block);
+    }
+
+    context.assert_shuffling_reused_after_eviction(start_of_epoch(3));
+}
+
+#[test]
 fn fast_confirmation_rule_runs_at_the_start_of_every_slot() {
     let mut context =
         Context::minimal_with_fast_confirmation(StoreConfig::default().max_empty_slots);
