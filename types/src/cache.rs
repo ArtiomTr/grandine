@@ -11,7 +11,7 @@ use crate::{
 
 // Possible optimization: cache all proposer indices in an epoch.
 // If possible, compute proposer indices in one go along with
-// `Cache.active_validator_indices_shuffled` and remove `Cache.active_validator_indices_ordered`.
+// `Shuffling.shuffled` and remove `Shuffling.ordered`.
 // Optionally cache more epochs and rotate proposer indices just like active validator indices.
 //
 // The fields in `Cache` are ordered from short-lived to long-lived.
@@ -25,8 +25,7 @@ pub struct Cache {
     // `once_cell_try` is stabilized. `get_or_try_init` can be emulated with `get` and `set`,
     // but that is subject to a race condition that may affect performance.
     pub proposer_index: OnceCell<ValidatorIndex>,
-    pub active_validator_indices_ordered: EnumMap<RelativeEpoch, OnceCell<PackedIndices>>,
-    pub active_validator_indices_shuffled: EnumMap<RelativeEpoch, OnceCell<PackedIndices>>,
+    pub shufflings: EnumMap<RelativeEpoch, OnceCell<Arc<Shuffling>>>,
     pub total_active_balance: EnumMap<RelativeEpoch, OnceCell<NonZeroGwei>>,
 }
 
@@ -36,18 +35,22 @@ impl Cache {
     }
 
     pub fn advance_epoch(&mut self) {
-        let ordered = &mut self.active_validator_indices_ordered;
-        let shuffled = &mut self.active_validator_indices_shuffled;
+        let shufflings = &mut self.shufflings;
         let balance = &mut self.total_active_balance;
 
-        ordered[RelativeEpoch::Previous] = core::mem::take(&mut ordered[RelativeEpoch::Current]);
-        shuffled[RelativeEpoch::Previous] = core::mem::take(&mut shuffled[RelativeEpoch::Current]);
+        shufflings[RelativeEpoch::Previous] =
+            core::mem::take(&mut shufflings[RelativeEpoch::Current]);
         balance[RelativeEpoch::Previous] = core::mem::take(&mut balance[RelativeEpoch::Current]);
 
-        ordered[RelativeEpoch::Current] = core::mem::take(&mut ordered[RelativeEpoch::Next]);
-        shuffled[RelativeEpoch::Current] = core::mem::take(&mut shuffled[RelativeEpoch::Next]);
+        shufflings[RelativeEpoch::Current] = core::mem::take(&mut shufflings[RelativeEpoch::Next]);
         balance[RelativeEpoch::Current] = core::mem::take(&mut balance[RelativeEpoch::Next]);
     }
+}
+
+#[derive(Default, Debug)]
+pub struct Shuffling {
+    pub ordered: OnceCell<PackedIndices>,
+    pub shuffled: OnceCell<PackedIndices>,
 }
 
 // Possible optimization: store the discriminant in alignment bits.

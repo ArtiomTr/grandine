@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use arithmetic::{NonZeroExt as _, U64Ext as _, UsizeExt as _};
 use helper_functions::{
@@ -14,7 +16,7 @@ use try_from_iterator::TryFromIterator as _;
 use typenum::Unsigned as _;
 use types::{
     PtcWindow,
-    cache::PackedIndices,
+    cache::Shuffling,
     capella::containers::HistoricalSummary,
     config::Config,
     gloas::{beacon_state::BeaconState, containers::BuilderPendingPayment},
@@ -93,13 +95,12 @@ pub fn process_epoch<P: Preset>(
     fulu::process_proposer_lookahead(config, state)?;
 
     // > [New in Gloas:EIP7732]
-    let (ordered, shuffled) = process_ptc_window(state)?;
+    let shuffling = process_ptc_window(state)?;
 
     state.cache.advance_epoch();
 
     if P::MinSeedLookahead::U64 == 1 {
-        state.cache.active_validator_indices_ordered[RelativeEpoch::Next] = ordered.into();
-        state.cache.active_validator_indices_shuffled[RelativeEpoch::Next] = shuffled.into();
+        state.cache.shufflings[RelativeEpoch::Next] = shuffling.into();
     }
 
     Ok(())
@@ -190,7 +191,7 @@ fn process_pending_deposits<P: Preset>(
 
 fn process_ptc_window<P: Preset>(
     state: &mut impl PostGloasBeaconState<P>,
-) -> Result<(PackedIndices, PackedIndices)> {
+) -> Result<Arc<Shuffling>> {
     let mut ptc_window = state.ptc_window().into_iter().collect::<Vec<_>>();
     let last_epoch_start = ptc_window.len().try_sub(P::SlotsPerEpoch::USIZE)?;
 
@@ -198,14 +199,14 @@ fn process_ptc_window<P: Preset>(
 
     let target_epoch = get_current_epoch(state).try_add(P::MinSeedLookahead::U64.try_add(1)?)?;
 
-    let (ptcs, ordered, shuffled) = ptc_for_epoch_processing(state, target_epoch)?;
+    let (ptcs, shuffling) = ptc_for_epoch_processing(state, target_epoch)?;
 
     let refs = ptcs.iter().collect::<Vec<_>>();
     ptc_window[last_epoch_start..].copy_from_slice(&refs);
 
     *state.ptc_window_mut() = PtcWindow::<P>::try_from_iter(ptc_window.into_iter().cloned())?;
 
-    Ok((ordered, shuffled))
+    Ok(shuffling)
 }
 
 fn process_builder_pending_payments<P: Preset>(

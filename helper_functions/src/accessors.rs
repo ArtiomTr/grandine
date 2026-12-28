@@ -25,7 +25,7 @@ use types::{
         containers::SyncCommittee,
         primitives::{ParticipationFlags, SubcommitteeIndex},
     },
-    cache::{IndexSlice, PackedIndices},
+    cache::{IndexSlice, PackedIndices, Shuffling},
     config::Config,
     gloas::{
         consts::{
@@ -259,7 +259,9 @@ pub fn get_or_init_active_validator_indices_ordered<P: Preset>(
     relative_epoch: RelativeEpoch,
     report_cache_miss: bool,
 ) -> Result<&PackedIndices> {
-    state.cache().active_validator_indices_ordered[relative_epoch].get_or_try_init(|| {
+    let shuffling = state.cache().shufflings[relative_epoch].get_or_init(Arc::default);
+
+    shuffling.ordered.get_or_try_init(|| {
         if report_cache_miss {
             #[cfg(feature = "metrics")]
             if let Some(metrics) = METRICS.get() {
@@ -330,7 +332,9 @@ pub fn get_or_init_active_validator_indices_shuffled<P: Preset>(
 where
     P::ValidatorRegistryLimit: FitsInU64,
 {
-    state.cache().active_validator_indices_shuffled[relative_epoch].get_or_try_init(|| {
+    let shuffling = state.cache().shufflings[relative_epoch].get_or_init(Arc::default);
+
+    shuffling.shuffled.get_or_try_init(|| {
         if report_cache_miss {
             #[cfg(feature = "metrics")]
             if let Some(metrics) = METRICS.get() {
@@ -1066,9 +1070,19 @@ pub fn initialize_shuffled_indices<'attestations, P: Preset>(
     state: &impl BeaconState<P>,
     attestations: impl IntoIterator<Item = &'attestations (impl Attestation<P> + 'attestations)>,
 ) -> Result<()> {
-    let shuffled = &state.cache().active_validator_indices_shuffled;
-    let have_previous = shuffled[RelativeEpoch::Previous].get().is_some();
-    let have_current = shuffled[RelativeEpoch::Current].get().is_some();
+    let shufflings = &state.cache().shufflings;
+
+    let have_previous = shufflings[RelativeEpoch::Previous]
+        .get_or_init(Arc::default)
+        .shuffled
+        .get()
+        .is_some();
+
+    let have_current = shufflings[RelativeEpoch::Current]
+        .get_or_init(Arc::default)
+        .shuffled
+        .get()
+        .is_some();
 
     if have_previous && have_current {
         return Ok(());
@@ -1244,21 +1258,28 @@ pub fn ptc_for_slot<P: Preset>(state: &impl BeaconState<P>, slot: Slot) -> Resul
     ptc_from_committee_members(state, slot, members)
 }
 
-// Compute PTCs for every slot of any epoch, along with the ordered and shuffled active validator
-// indices of that epoch. Used in epoch processing where the target epoch
-// (current + `MinSeedLookahead` + 1) exceeds the range covered by the shuffling cache
-// (prev/current/next only). The indices are returned so that the caller can store them in the cache
-// once the epoch is in range, rather than have them computed a second time.
+// Compute PTCs for every slot of any epoch, along with the shuffling of that epoch.
+// Used in epoch processing where the target epoch (current + `MinSeedLookahead` + 1) exceeds the
+// range covered by `Cache.shufflings` (prev/current/next only). The shuffling is returned so that
+// the caller can store it there once the epoch is in range.
 pub fn ptc_for_epoch_processing<P: Preset>(
     state: &impl BeaconState<P>,
     epoch: Epoch,
-) -> Result<(Vec<Ptc<P>>, PackedIndices, PackedIndices)> {
-    let ordered = pack_indices(
-        get_active_validator_indices_by_epoch(state, epoch),
-        state.validators().len_usize(),
-    );
+) -> Result<(Vec<Ptc<P>>, Arc<Shuffling>)> {
+    let shuffling = Arc::<Shuffling>::default();
+
+    let ordered = shuffling.ordered.get_or_init(|| {
+        pack_indices(
+            get_active_validator_indices_by_epoch(state, epoch),
+            state.validators().len_usize(),
+        )
+    });
+
     let attester_seed = get_seed_by_epoch(state, epoch, DOMAIN_BEACON_ATTESTER)?;
-    let shuffled = shuffle_indices::<P>(&ordered, attester_seed);
+
+    let shuffled = shuffling
+        .shuffled
+        .get_or_init(|| shuffle_indices::<P>(ordered, attester_seed));
 
     let validator_count = ValidatorIndex::try_from(shuffled.len())?;
     let committees_per_slot =
@@ -1297,7 +1318,7 @@ pub fn ptc_for_epoch_processing<P: Preset>(
         })
         .collect::<Result<_>>()?;
 
-    Ok((ptcs, ordered, shuffled))
+    Ok((ptcs, shuffling))
 }
 
 fn ptc_from_committee_members<P: Preset>(
